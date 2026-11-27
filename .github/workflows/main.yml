@@ -1,4 +1,3 @@
-
 name: Nova Pool - Build Debug APK
 
 on:
@@ -12,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: nova-pool-debug
+  group: nova-pool-debug-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Nova Pool APK
+    name: Build Nova Pool Debug
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -25,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -34,175 +33,137 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Extract source ZIP if needed
+      - name: Extract source ZIP
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          PROJECT_DIR=$(find "$GITHUB_WORKSPACE" \
-            -type f -name gradlew \
-            -not -path '*/.gradle/*' \
-            -print -quit | xargs -r dirname)
+          PROJECT_DIR=$(find "$GITHUB_WORKSPACE" -type f -name gradlew \
+            -not -path '*/.gradle/*' -print -quit | xargs -r dirname)
 
           if [ -z "$PROJECT_DIR" ]; then
-            ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
-              -maxdepth 2 -type f \
-              -iname '*.zip' \
-              -print -quit)
-
+            ZIP_FILE=$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f \
+              -iname '*.zip' -print -quit)
             if [ -z "$ZIP_FILE" ]; then
-              echo "ERROR: No Gradle project or source ZIP found"
+              echo "ERROR: No gradlew project or source ZIP found."
               exit 1
             fi
 
-            echo "Extracting: $ZIP_FILE"
-
             mkdir -p "$RUNNER_TEMP/nova-source"
-
-            unzip -q "$ZIP_FILE" \
-              -d "$RUNNER_TEMP/nova-source"
-
-            PROJECT_DIR=$(find "$RUNNER_TEMP/nova-source" \
-              -type f -name gradlew \
-              -print -quit | xargs -r dirname)
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/nova-source"
+            PROJECT_DIR=$(find "$RUNNER_TEMP/nova-source" -type f \
+              -name gradlew -print -quit | xargs -r dirname)
           fi
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: gradlew not found"
+            echo "ERROR: gradlew not found after extraction."
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Using project: $PROJECT_DIR"
 
-          echo "Project located at: $PROJECT_DIR"
-
-      - name: Verify project files
+      - name: Verify project and icon resource locations
+        shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           cd "$PROJECT_DIR"
 
           test -f gradlew
           test -f settings.gradle.kts
-          test -f build.gradle.kts
           test -f app/build.gradle.kts
           test -f gradle/libs.versions.toml
 
-          chmod +x gradlew
+          test -f app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          test -f app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
 
-          echo "Project structure OK"
+          if grep -q 'foojay-resolver-convention' settings.gradle.kts; then
+            echo "ERROR: Foojay resolver plugin is still enabled."
+            exit 1
+          fi
+
+          if [ -f gradle/gradle-daemon-jvm.properties ]; then
+            echo "ERROR: Remove gradle/gradle-daemon-jvm.properties; CI uses JDK 17."
+            exit 1
+          fi
+
+          chmod +x gradlew
 
       - name: Locate Android SDK Manager
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager \
-            -print -quit)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found"
-            exit 1
-          fi
-
+            -type f -name sdkmanager -print -quit)
+          test -n "$SDKMANAGER"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-          echo "Found: $SDKMANAGER"
-
-      - name: Accept Android licenses
+      - name: Accept Android SDK licenses
         shell: bash
         run: |
           set +o pipefail
-
-          yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --licenses
-
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
           set -o pipefail
 
-      - name: Install Android SDK 37
+      - name: Install Android SDK packages
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --list > "$RUNNER_TEMP/sdk-packages.txt"
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list \
+            > "$RUNNER_TEMP/sdk-packages.txt"
 
-          PLATFORM_PACKAGE=$(grep -oE \
-            'platforms;android-37(\.0)?' \
-            "$RUNNER_TEMP/sdk-packages.txt" | head -1)
+          PLATFORM_PACKAGE=$(grep -oE 'platforms;android-37(\.[0-9]+)?' \
+            "$RUNNER_TEMP/sdk-packages.txt" | head -1 || true)
 
           if [ -z "$PLATFORM_PACKAGE" ]; then
-            echo "Android API 37 package not found"
-            grep -i 'android-37' \
+            echo "Android API 37 platform not found in SDK repository."
+            grep -i 'platforms;android-37' \
               "$RUNNER_TEMP/sdk-packages.txt" || true
             exit 1
           fi
 
-          echo "Installing $PLATFORM_PACKAGE"
-
-          "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "$PLATFORM_PACKAGE"
+            "$PLATFORM_PACKAGE" \
+            "build-tools;36.0.0"
 
-      - name: Prepare Android platform alias
+      - name: Verify JDK and Gradle
         shell: bash
         run: |
-          set -e
-
-          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && \
-             [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
-            ln -s android-37.0 \
-              "$ANDROID_HOME/platforms/android-37"
-          fi
-
-          ls -la "$ANDROID_HOME/platforms"
-
-      - name: Verify build environment
-        run: |
+          set -euo pipefail
           java -version
-          "$SDKMANAGER" --version
-
           cd "$PROJECT_DIR"
-
           ./gradlew --version
 
       - name: Build Debug APK
         shell: bash
         run: |
-          set -e
-
+          set -euo pipefail
           cd "$PROJECT_DIR"
-
-          ./gradlew :app:assembleDebug \
+          ./gradlew clean :app:assembleDebug \
             --no-daemon \
             --stacktrace
 
-      - name: Verify APK
+      - name: Verify APK package
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          cd "$PROJECT_DIR"
 
-          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
-            -maxdepth 1 -type f -name '*.apk' \
-            -print -quit)
+          APK=$(find app/build/outputs/apk/debug -maxdepth 1 \
+            -type f -name '*.apk' -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "ERROR: APK not generated"
-            find "$PROJECT_DIR/app/build/outputs" \
-              -type f || true
+            echo "ERROR: Debug APK was not generated."
+            find app/build/outputs -type f || true
             exit 1
           fi
 
+          unzip -t "$APK"
           mkdir -p "$RUNNER_TEMP/apk-output"
-
-          cp "$APK" \
-            "$RUNNER_TEMP/apk-output/Nova-Pool-Debug.apk"
-
-          ls -lh "$RUNNER_TEMP/apk-output"
+          cp "$APK" "$RUNNER_TEMP/apk-output/Nova-Pool-Debug.apk"
+          ls -lh "$RUNNER_TEMP/apk-output/Nova-Pool-Debug.apk"
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
